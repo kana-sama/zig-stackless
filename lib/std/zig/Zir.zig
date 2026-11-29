@@ -932,6 +932,8 @@ pub const Inst = struct {
         type_name,
         /// Implement builtin `@Frame`. Uses `un_node`.
         frame_type,
+        coroutine_frame_size,
+        coroutine_suspend,
 
         /// Implements the `@intFromFloat` builtin.
         /// Uses `pl_node` with payload `Bin`. `lhs` is dest type, `rhs` is operand.
@@ -1272,6 +1274,8 @@ pub const Inst = struct {
                 .tag_name,
                 .type_name,
                 .frame_type,
+                .coroutine_frame_size,
+                .coroutine_suspend,
                 .int_from_float,
                 .float_from_int,
                 .ptr_from_int,
@@ -1556,6 +1560,8 @@ pub const Inst = struct {
                 .tag_name,
                 .type_name,
                 .frame_type,
+                .coroutine_frame_size,
+                .coroutine_suspend,
                 .int_from_float,
                 .float_from_int,
                 .ptr_from_int,
@@ -1820,6 +1826,8 @@ pub const Inst = struct {
                 .tag_name = .un_node,
                 .type_name = .un_node,
                 .frame_type = .un_node,
+                .coroutine_frame_size = .un_node,
+                .coroutine_suspend = .un_node,
 
                 .int_from_float = .pl_node,
                 .float_from_int = .pl_node,
@@ -3641,6 +3649,10 @@ pub const Inst = struct {
         container_layout,
         enum_mode,
         spirv_type_options,
+        async_frame,
+        async_init,
+        async_resume,
+        async_data_type,
         // Values
         calling_convention_c,
         calling_convention_inline,
@@ -4326,6 +4338,8 @@ fn findTrackableInner(
         .tag_name,
         .type_name,
         .frame_type,
+        .coroutine_frame_size,
+        .coroutine_suspend,
         .int_from_float,
         .float_from_int,
         .ptr_from_int,

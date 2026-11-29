@@ -51,6 +51,11 @@ pub const Tag = enum {
     frame,
     Frame,
     frame_address,
+    async_frame,
+    async_frame_size,
+    async_init,
+    async_resume,
+    async_suspend,
     has_decl,
     has_field,
     import,
@@ -523,6 +528,11 @@ pub const list = list: {
                 .param_count = 1,
             },
         },
+        .{ "@asyncFrame", .{ .tag = .async_frame, .param_count = 0 } },
+        .{ "@asyncFrameSize", .{ .tag = .async_frame_size, .param_count = 1 } },
+        .{ "@asyncInit", .{ .tag = .async_init, .param_count = 2 } },
+        .{ "@asyncResume", .{ .tag = .async_resume, .param_count = 2 } },
+        .{ "@asyncSuspend", .{ .tag = .async_suspend, .param_count = 1 } },
         .{
             "@frameAddress",
             .{

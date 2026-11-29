@@ -334,6 +334,11 @@ all_type_references: std.ArrayList(TypeReference) = .empty,
 /// Freelist of indices in `all_type_references`.
 free_type_references: std.ArrayList(u32) = .empty,
 
+/// Function bodies whose suspension effects were queried during coroutine specialization.
+coroutine_observed_bodies: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty,
+coroutine_suspend_sites: std.AutoHashMapUnmanaged(InternPool.Index, LazySrcLoc) = .empty,
+coroutine_layouts: std.AutoHashMapUnmanaged(InternPool.Index, CoroutineLayout) = .empty,
+
 /// Populated by analysis of `AnalUnit.wrap(.{ .memoized_state = s })`, where `s` depends on the element.
 std_lang_decl_values: StdLangDecl.Memoized = .initFill(.none),
 
@@ -804,6 +809,7 @@ pub const CompileLogLine = struct {
 };
 
 pub const Reference = struct {
+    runtime_call: bool = false,
     /// The `AnalUnit` whose semantic analysis was triggered by this reference.
     referenced: AnalUnit,
     /// Index into `all_references` of the next `Reference` triggered by the same `AnalUnit`.
@@ -1524,7 +1530,7 @@ pub const SrcLoc = struct {
                 const tree = try src_loc.file_scope.getTree(zcu);
                 const node = node_off.toAbsolute(src_loc.base_node);
                 var buf: [1]Ast.Node.Index = undefined;
-                const full = tree.fullCall(&buf, node).?;
+                const full = tree.fullCall(&buf, node) orelse return tree.tokenToSpan(tree.nodeMainToken(node));
                 return tree.nodeToSpan(full.ast.fn_expr);
             },
             .node_offset_field_name => |node_off| {
@@ -1680,6 +1686,10 @@ pub const SrcLoc = struct {
                 const node = call_arg.call_node_offset.toAbsolute(src_loc.base_node);
                 var buf: [2]Ast.Node.Index = undefined;
                 const call_full = tree.fullCall(buf[0..1], node) orelse {
+                    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call")) {
+                        const args = tree.builtinCallParams(&buf, node).?;
+                        return tree.nodeToSpan(args[call_arg.arg_index]);
+                    }
                     assert(tree.nodeTag(node) == .builtin_call);
                     const call_args_node: Ast.Node.Index = @fromBackingInt(@intCast(tree.extra_data[@backingInt(tree.nodeData(node).extra_range.end) - 1]));
                     switch (tree.nodeTag(call_args_node)) {
@@ -2932,6 +2942,11 @@ pub fn deinit(zcu: *Zcu) void {
         for (zcu.failed_codegen.values()) |value| value.destroy(gpa);
         for (zcu.failed_types.values()) |value| value.destroy(gpa);
         zcu.analysis_in_progress.deinit(gpa);
+        zcu.coroutine_observed_bodies.deinit(gpa);
+        zcu.coroutine_suspend_sites.deinit(gpa);
+        var layouts = zcu.coroutine_layouts.valueIterator();
+        while (layouts.next()) |layout| gpa.free(layout.members);
+        zcu.coroutine_layouts.deinit(gpa);
         zcu.failed_analysis.deinit(gpa);
         zcu.transitive_failed_analysis.deinit(gpa);
         zcu.dependency_loops.deinit(gpa);
@@ -3833,6 +3848,14 @@ pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
         return;
     }
 
+    switch (unit.unwrap()) {
+        .func => |f| {
+            _ = zcu.coroutine_suspend_sites.remove(f);
+            if (zcu.coroutine_layouts.fetchRemove(f)) |old| zcu.gpa.free(old.value.members);
+        },
+        else => {},
+    }
+
     // Compile errors
     if (zcu.failed_analysis.fetchSwapRemove(unit)) |kv| {
         kv.value.destroy(gpa);
@@ -3947,7 +3970,7 @@ pub fn addUnitReference(
     referenced_unit: AnalUnit,
     ref_src: LazySrcLoc,
     inline_frame: InlineReferenceFrame.Index.Optional,
-) Allocator.Error!void {
+) Allocator.Error!u32 {
     const gpa = zcu.gpa;
 
     zcu.clearCachedResolvedReferences();
@@ -3971,6 +3994,7 @@ pub fn addUnitReference(
     };
 
     gop.value_ptr.* = @intCast(ref_idx);
+    return @intCast(ref_idx);
 }
 
 pub fn addTypeReference(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPool.Index, ref_src: LazySrcLoc) Allocator.Error!void {
@@ -4509,6 +4533,53 @@ pub fn setFileRootType(zcu: *Zcu, file_index: File.Index, root_type: InternPool.
     const file_index_unwrapped = file_index.unwrap(ip);
     const files = ip.getLocalShared(file_index_unwrapped.tid).files.acquire();
     files.view().items(.root_type)[file_index_unwrapped.index] = root_type;
+}
+
+pub const CoroutineLayout = struct {
+    storage: u64,
+    allocation: u64,
+    /// Concrete functions suspended in this allocation, with the entry first.
+    members: []const InternPool.Index,
+};
+
+/// Source positions of functions that share each materialized coroutine frame.
+pub fn coroutineFrameReport(zcu: *Zcu, arena: Allocator) Allocator.Error![]const u8 {
+    const FileInfo = struct { path: []const u8, hash: u64 };
+    const Record = struct { file: []const u8, hash: u64, offset: u32, size: u64, entry: ?[]const u8 };
+    var files: std.AutoHashMapUnmanaged(*File, FileInfo) = .empty;
+    var records: std.ArrayList(Record) = .empty;
+    var layouts = zcu.coroutine_layouts.valueIterator();
+    while (layouts.next()) |layout| {
+        var entry_name: ?[]const u8 = null;
+        for (layout.members, 0..) |member, i| {
+            const func = zcu.funcInfo(member);
+            const owner = if (func.generic_owner == .none) func else zcu.funcInfo(func.generic_owner);
+            const src = zcu.navSrcLoc(owner.owner_nav).upgradeOrLost(zcu) orelse continue;
+            const tree = src.file_scope.getTree(zcu) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            var buf: [1]std.zig.Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&buf, src.base_node) orelse continue;
+            const token = proto.name_token orelse continue;
+            if (i == 0) entry_name = tree.tokenSlice(token);
+            if (entry_name == null) continue;
+            const file = try files.getOrPut(arena, src.file_scope);
+            if (!file.found_existing) file.value_ptr.* = .{
+                .path = try src.file_scope.path.toAbsolute(&zcu.comp.dirs, arena),
+                .hash = std.hash.Wyhash.hash(0, tree.source),
+            };
+            try records.append(arena, .{
+                .file = file.value_ptr.path,
+                .hash = file.value_ptr.hash,
+                .offset = tree.tokenStart(token),
+                .size = layout.allocation,
+                .entry = if (i == 0) null else entry_name,
+            });
+        }
+    }
+    if (records.items.len == 0) return "";
+    return std.json.Stringify.valueAlloc(arena, records.items, .{});
 }
 
 pub fn navSrcLoc(zcu: *const Zcu, nav_index: InternPool.Nav.Index) LazySrcLoc {

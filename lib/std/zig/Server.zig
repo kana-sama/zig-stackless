@@ -80,6 +80,8 @@ pub const Message = struct {
         discovered_inputs,
         /// Body is a Config.
         config,
+        /// Stackless extension. JSON records describing concrete coroutine frame allocations.
+        coroutine_frames = 0x40000001,
 
         /// The first message sent by the server over the build system protocol.
         /// Body is a `Handshake`.

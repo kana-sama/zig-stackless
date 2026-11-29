@@ -4621,6 +4621,19 @@ fn serveUpdateResults(s: *Server, comp: *Compilation) !void {
         return;
     }
 
+    if (comp.zcu) |zcu| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const report = if (comp.cache_use == .whole and comp.digest != null)
+            comp.dirs.local_cache.handle.readFileAlloc(comp.io, "coroutine-frames/" ++ std.Build.Cache.binToHex(comp.digest.?), arena.allocator(), .unlimited) catch |err| switch (err) {
+                error.FileNotFound => "",
+                else => return err,
+            }
+        else
+            try zcu.coroutineFrameReport(arena.allocator());
+        if (report.len != 0) try s.serveStringMessage(.coroutine_frames, report);
+    }
+
     if (comp.digest) |digest| {
         try s.serveEmitDigest(&digest, .{
             .flags = .{ .cache_hit = comp.last_update_was_cache_hit },

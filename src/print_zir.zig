@@ -257,6 +257,8 @@ const Writer = struct {
             .tag_name,
             .type_name,
             .frame_type,
+            .coroutine_frame_size,
+            .coroutine_suspend,
             .clz,
             .ctz,
             .pop_count,

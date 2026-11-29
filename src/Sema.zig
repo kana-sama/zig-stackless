@@ -44,6 +44,13 @@ gpa: Allocator,
 /// This arena will be cleared when the sema is destroyed.
 arena: Allocator,
 code: Zir,
+coroutine_step: bool = false,
+coroutine_effects: std.AutoHashMapUnmanaged(InternPool.Index, bool) = .empty,
+coroutine_suspend_site: ?LazySrcLoc = null,
+coroutine_invocations: std.AutoHashMapUnmanaged(Zcu.InlineReferenceFrame.Index, void) = .empty,
+coroutine_frame_refs: std.AutoArrayHashMapUnmanaged(Air.Inst.Index, struct { id: Zcu.InlineReferenceFrame.Index, root: bool }) = .empty,
+coroutine_yields: std.AutoArrayHashMapUnmanaged(Air.Inst.Index, struct { src: LazySrcLoc, owner: Zcu.InlineReferenceFrame.Index }) = .empty,
+
 air_instructions: std.MultiArrayList(Air.Inst) = .{},
 air_extra: std.ArrayList(u32) = .empty,
 /// Maps ZIR to AIR.
@@ -119,7 +126,7 @@ exports: std.ArrayList(Zcu.Export) = .empty,
 /// All references registered so far by this `Sema`. This is a temporary duplicate
 /// of data stored in `Zcu.all_references`. It exists to avoid adding references to
 /// a given `AnalUnit` multiple times.
-references: std.array_hash_map.Auto(AnalUnit, void) = .empty,
+references: std.array_hash_map.Auto(AnalUnit, u32) = .empty,
 type_references: std.array_hash_map.Auto(InternPool.Index, void) = .empty,
 
 /// All dependencies registered so far by this `Sema`. This is a temporary duplicate
@@ -1271,6 +1278,8 @@ fn analyzeBodyInner(
             .error_name                   => try sema.zirErrorName(block, inst),
             .tag_name                     => try sema.zirTagName(block, inst),
             .type_name                    => try sema.zirTypeName(block, inst),
+            .coroutine_frame_size         => try sema.zirCoroutineFrameSize(block, inst),
+            .coroutine_suspend            => try sema.zirCoroutineSuspend(block, inst),
             .frame_type                   => try sema.zirFrameType(block, inst),
             .int_from_float               => try sema.zirIntFromFloat(block, inst),
             .float_from_int               => try sema.zirFloatFromInt(block, inst),
@@ -6706,7 +6715,12 @@ fn analyzeCall(
         return sema.failWithNeededComptime(block, func_src, .{ .simple = .generic_call_target });
     }
 
-    const inline_requested = func_ty_info.cc == .@"inline" or modifier == .always_inline;
+    const coroutine_inline = if (sema.coroutine_step and !block.isComptime() and func_ty_info.cc == .auto and
+        func_val != null and !any_generic_types and !any_comptime_params and modifier != .always_inline)
+        try sema.shouldInlineCoroutine(block, call_src, ip.unwrapCoercedFunc(func_val.?.toIntern()))
+    else
+        false;
+    const inline_requested = func_ty_info.cc == .@"inline" or modifier == .always_inline or coroutine_inline;
 
     // If the modifier is `.compile_time`, or if the return type is non-generic and comptime-only,
     // then we need to enter a comptime scope *now* to make sure the args are comptime-eval'd.
@@ -7065,11 +7079,26 @@ fn analyzeCall(
             break :func .{ Air.internedToRef(func_instance), runtime_args.items };
         };
 
+        if (sema.coroutine_step and func_ty_info.cc == .auto and (any_generic_types or any_comptime_params)) {
+            const instance = runtime_func.toInterned().?;
+            if (try sema.shouldInlineCoroutine(block, call_src, instance))
+                return sema.analyzeCall(block, callee, func_ty, func_src, call_src, .always_inline, ensure_result_used, .{ .resolved = .{ .src = call_src, .args = args } }, null, operation);
+        }
+
         ref_func: {
-            const runtime_func_val = sema.resolveValue(runtime_func) orelse break :ref_func;
+            const runtime_func_val = if (!any_generic_types and !any_comptime_params)
+                func_val orelse break :ref_func
+            else
+                sema.resolveValue(runtime_func) orelse break :ref_func;
             if (!ip.isFuncBody(runtime_func_val.toIntern())) break :ref_func;
             const orig_fn_index = ip.unwrapCoercedFunc(runtime_func_val.toIntern());
-            try sema.addReferenceEntry(block, call_src, .wrap(.{ .func = orig_fn_index }));
+            const unit = AnalUnit.wrap(.{ .func = orig_fn_index });
+            try sema.addReferenceEntry(block, call_src, unit);
+            if (!block.is_typeof) {
+                const edge = &zcu.all_references.items[sema.references.get(unit).?];
+                if (!edge.runtime_call) edge.src = call_src;
+                edge.runtime_call = true;
+            }
             try zcu.ensureFuncBodyAnalysisQueued(orig_fn_index);
         }
 
@@ -19686,6 +19715,28 @@ fn zirFrame(
 ) CompileError!Air.Inst.Ref {
     const src_node: std.zig.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
+    const zcu = sema.pt.zcu;
+    const file = block.getFileScope(zcu);
+    if (file.mod == zcu.std_mod and std.mem.eql(u8, file.sub_file_path, "lang/coroutine.zig")) {
+        const helper = block.inlining orelse return sema.failWithUseOfAsync(block, src);
+        const ret: Type = .fromInterned(zcu.typeToFunc(.fromInterned(zcu.funcInfo(helper.func).ty)).?.return_type);
+        const caller = helper.call_block.inlining;
+        if (block.isComptime()) return .fromValue(try sema.pt.nullValue(ret));
+        if (!sema.coroutine_step or caller == null) {
+            // Body discovery must type-check code after an unwrap as well.
+            // The synchronous implementation returns null at run time.
+            const slot = try block.addTy(.alloc, try sema.pt.singleMutPtrType(ret));
+            _ = try block.addBinOp(.store, slot, .fromValue(try sema.pt.nullValue(ret)));
+            return block.addTyOp(.load, ret, slot);
+        }
+        const arg: Air.Inst.Index = @fromBackingInt(0);
+        const ref = try block.addTyOp(.wrap_optional, ret, arg.toRef());
+        try sema.coroutine_frame_refs.put(sema.arena, ref.toIndex().?, .{
+            .id = try caller.?.refFrame(zcu),
+            .root = caller.?.call_block.inlining == null,
+        });
+        return ref;
+    }
     return sema.failWithUseOfAsync(block, src);
 }
 
@@ -21225,9 +21276,142 @@ fn zirTypeName(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return sema.addNullTerminatedStrLit(type_name);
 }
 
+pub fn isCoroutineSupport(sema: *Sema, index: InternPool.Index) bool {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const f = zcu.funcInfo(index);
+    const source = if (f.generic_owner == .none) f else zcu.funcInfo(f.generic_owner);
+    const file = zcu.fileByIndex(ip.getNav(source.owner_nav).srcInst(ip).resolveFile(ip));
+    return file.mod == zcu.std_mod and std.mem.eql(u8, file.sub_file_path, "lang/coroutine.zig");
+}
+
+fn shouldInlineCoroutine(sema: *Sema, block: *Block, src: LazySrcLoc, index: InternPool.Index) CompileError!bool {
+    if (sema.isCoroutineSupport(index) or !try sema.coroutineMaySuspend(block, src, index)) return false;
+    const owner = sema.pt.zcu.funcInfo(index).generic_owner;
+    var inlining = block.inlining;
+    while (inlining) |call| : (inlining = call.call_block.inlining) {
+        if (call.func == index or call.func == owner)
+            return sema.fail(block, src, "recursive coroutine call would require an unbounded frame", .{});
+    }
+    return true;
+}
+
+/// Reuse typed, resolved call edges recorded by Sema. This search runs only
+/// when specializing a coroutine. Ordinary functions retain their normal ABI.
+fn coroutineMaySuspend(sema: *Sema, block: *Block, src: LazySrcLoc, root: InternPool.Index) CompileError!bool {
+    if (sema.coroutine_effects.get(root)) |cached| return cached;
+    const zcu = sema.pt.zcu;
+    var queue: std.ArrayList(InternPool.Index) = .empty;
+    var seen: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty;
+    try queue.append(sema.arena, root);
+    while (queue.pop()) |idx| {
+        if ((try seen.getOrPut(sema.arena, idx)).found_existing) continue;
+        if (sema.isCoroutineSupport(idx)) continue;
+        const unit = AnalUnit.wrap(.{ .func = idx });
+        if (zcu.analysis_in_progress.contains(unit)) continue;
+        try zcu.coroutine_observed_bodies.put(zcu.gpa, idx, {});
+        try sema.ensureFuncIesResolved(block, src, idx);
+        if (zcu.coroutine_suspend_sites.contains(idx)) {
+            try sema.coroutine_effects.put(sema.arena, root, true);
+            return true;
+        }
+        var ref_index = zcu.reference_table.get(unit) orelse continue;
+        while (ref_index != std.math.maxInt(u32)) {
+            const ref = zcu.all_references.items[ref_index];
+            ref_index = ref.next;
+            if (!ref.runtime_call) continue;
+            switch (ref.referenced.unwrap()) {
+                .func => |called| try queue.append(sema.arena, called),
+                else => {},
+            }
+        }
+    }
+    var visited = seen.keyIterator();
+    while (visited.next()) |idx| try sema.coroutine_effects.put(sema.arena, idx.*, false);
+    return false;
+}
+
+/// The bytes the standard library adds to a lowered step's storage for @asyncFrameSize.
+pub fn coroutineFrameOverhead(sema: *Sema, block: *Block) CompileError!u64 {
+    const zcu = sema.pt.zcu;
+    const ty: Type = .fromInterned(zcu.fileRootType(block.getFileScopeIndex(zcu)));
+    const name = try zcu.intern_pool.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "frame_overhead", .no_embedded_nulls);
+    const src = block.nodeOffset(.zero);
+    const ref = try sema.namespaceLookupVal(block, src, ty.getNamespaceIndex(zcu), name) orelse
+        return sema.fail(block, src, "missing coroutine frame overhead in standard library", .{});
+    return sema.resolveValue(ref).?.toUnsignedInt(zcu);
+}
+
+fn coroutineHelper(sema: *Sema, block: *Block, src: LazySrcLoc, name: []const u8) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const gpa = zcu.comp.gpa;
+    const io = zcu.comp.io;
+    const ip = &zcu.intern_pool;
+    const file = zcu.module_roots.get(zcu.std_mod).?.unwrap().?;
+    try sema.declareDependency(.{ .source_file = file });
+    try pt.ensureFilePopulated(file);
+    const root_ty: Type = .fromInterned(zcu.fileRootType(file));
+    const lang_ref = try sema.namespaceLookupVal(block, src, root_ty.getNamespaceIndex(zcu), try ip.getOrPutString(gpa, io, pt.tid, "lang", .no_embedded_nulls)) orelse
+        return sema.fail(block, src, "standard library is missing 'lang'", .{});
+    const lang_ty = try sema.analyzeAsType(block, src, .std_lang_decl, lang_ref);
+    return try sema.namespaceLookupVal(block, src, lang_ty.getNamespaceIndex(zcu), try ip.getOrPutString(gpa, io, pt.tid, name, .no_embedded_nulls)) orelse
+        sema.fail(block, src, "standard library is missing 'lang.{s}'", .{name});
+}
+
+fn zirCoroutineFrameSize(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+    const op = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
+    const src = block.builtinCallArgSrc(op.src_node, 0);
+    const zcu = sema.pt.zcu;
+    const arg = sema.resolveInst(op.operand);
+    const ty = sema.typeOf(arg);
+    const fn_ty = if (ty.isSinglePointer(zcu)) ty.childType(zcu) else ty;
+    if (zcu.typeToFunc(fn_ty) == null)
+        return sema.fail(block, src, "expected a function or comptime-known function pointer, found '{f}'", .{ty.fmt(zcu)});
+    if (sema.resolveValue(arg) == null)
+        return sema.fail(block, src, "coroutine entry must be comptime-known", .{});
+    const size = try sema.coroutineHelper(block, src, "asyncFrameSize");
+    return sema.analyzeCall(block, size, sema.typeOf(size), src, src, .auto, false, .{
+        .resolved = .{ .src = src, .args = &.{arg} },
+    }, null, .call);
+}
+
+fn zirCoroutineSuspend(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+    const op = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
+    const src = block.nodeOffset(op.src_node);
+    const ty = try sema.pt.singleMutPtrType(.anyopaque);
+    const arg = try sema.coerce(block, ty, sema.resolveInst(op.operand), block.builtinCallArgSrc(op.src_node, 0));
+    if (block.is_typeof) return sema.pt.undefRef(ty);
+    if (block.isComptime()) return sema.fail(block, src, "cannot suspend during comptime evaluation", .{});
+    if (!sema.coroutine_step) {
+        const fn_ty: Type = .fromInterned(sema.pt.zcu.funcInfo(sema.func_index).ty);
+        if (sema.pt.zcu.typeToFunc(fn_ty).?.cc != .auto) return sema.fail(block, src, "suspending function must use the automatic calling convention", .{});
+        sema.coroutine_suspend_site = src;
+        _ = try block.addNoOp(.trap);
+        return block.addTyOp(.ptr_cast, ty, arg);
+    }
+    var scope = block.inlining;
+    while (scope) |call| : (scope = call.call_block.inlining) {
+        const func_ty = Type.fromInterned(sema.pt.zcu.funcInfo(call.func).ty);
+        const cc = sema.pt.zcu.typeToFunc(func_ty).?.cc;
+        if (cc != .auto) return sema.fail(block, src, "suspending function must use the automatic calling convention", .{});
+        try sema.coroutine_invocations.put(sema.arena, try call.refFrame(sema.pt.zcu), {});
+    }
+    const ref = try block.addTyOp(.ptr_cast, ty, arg);
+    try sema.coroutine_yields.put(sema.arena, ref.toIndex().?, .{ .src = src, .owner = try block.inlining.?.refFrame(sema.pt.zcu) });
+    return ref;
+}
+
 fn zirFrameType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
+    const zcu = sema.pt.zcu;
+    if (block.getFileScope(zcu).mod == zcu.std_mod and std.mem.eql(u8, block.getFileScope(zcu).sub_file_path, "lang/coroutine.zig")) {
+        const func = sema.resolveInst(inst_data.operand).toInterned() orelse return sema.fail(block, src, "coroutine entry must be comptime-known", .{});
+        try sema.ensureFuncIesResolved(block, src, func);
+        const layout = zcu.coroutine_layouts.get(func) orelse return sema.fail(block, src, "expected coroutine step function", .{});
+        return .fromType(try sema.pt.arrayType(.{ .len = layout.storage, .child = .u8_type }));
+    }
     return sema.failWithUseOfAsync(block, src);
 }
 
@@ -25529,6 +25713,17 @@ fn zirStdLangValue(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
         .enum_mode          => .@"Type.Enum.Mode",
         .spirv_type_options => .@"Type.Spirv",
         // zig fmt: on
+
+        .async_data_type => return .fromType(try pt.singleMutPtrType(.anyopaque)),
+        .async_frame, .async_init, .async_resume => |tag| {
+            const name: []const u8 = switch (tag) {
+                .async_frame => "asyncFrame",
+                .async_init => "asyncInit",
+                .async_resume => "asyncResume",
+                else => unreachable,
+            };
+            return sema.coroutineHelper(block, src, name);
+        },
 
         // Values are handled here.
         .calling_convention_c => {
@@ -30895,7 +31090,7 @@ pub fn addReferenceEntry(
     }
     const gop = try sema.references.getOrPut(sema.gpa, referenced_unit);
     if (gop.found_existing) return;
-    try zcu.addUnitReference(sema.owner, referenced_unit, src, inline_frame: {
+    gop.value_ptr.* = try zcu.addUnitReference(sema.owner, referenced_unit, src, inline_frame: {
         const block = opt_block orelse break :inline_frame .none;
         const inlining = block.inlining orelse break :inline_frame .none;
         const frame = try inlining.refFrame(zcu);

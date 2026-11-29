@@ -302,7 +302,7 @@ pub fn build(b: *std.Build) !void {
             "describe", "--match",    "*.*.*", //
             "--tags",   "--abbrev=9",
         }, &code, .ignore) catch {
-            break :v version_string;
+            break :v b.fmt("{s}+stackless", .{version_string});
         };
         const git_describe = mem.trim(u8, git_describe_untrimmed, " \n\r");
 
@@ -314,7 +314,7 @@ pub fn build(b: *std.Build) !void {
                         version_string, git_describe,
                     });
                 }
-                break :v version_string;
+                break :v b.fmt("{s}+stackless", .{version_string});
             },
             2 => {
                 // Untagged development build (e.g. 0.10.0-dev.2025+ecf0050a9).
@@ -324,6 +324,8 @@ pub fn build(b: *std.Build) !void {
                 const commit_id = it.next().?;
 
                 const ancestor_ver = try std.SemanticVersion.parse(tagged_ancestor);
+                if (zig_version.order(ancestor_ver) == .eq)
+                    break :v b.fmt("{s}+stackless.{s}", .{ version_string, commit_id[1..] });
                 if (zig_version.order(ancestor_ver) != .gt) {
                     std.process.fatal("zig version {f} must be greater than tagged ancestor {qf}", .{
                         zig_version, ancestor_ver,
@@ -333,7 +335,7 @@ pub fn build(b: *std.Build) !void {
                 // Check that the commit hash is prefixed with a 'g' (a Git convention).
                 if (commit_id.len < 1 or commit_id[0] != 'g') {
                     std.log.warn("unexpected \"git describe\" output: {s}", .{git_describe});
-                    break :v version_string;
+                    break :v b.fmt("{s}+stackless", .{version_string});
                 }
 
                 // The version is reformatted in accordance with the https://semver.org specification.
@@ -341,7 +343,7 @@ pub fn build(b: *std.Build) !void {
             },
             else => {
                 std.log.warn("unexpected \"git describe\" output: {s}", .{git_describe});
-                break :v version_string;
+                break :v b.fmt("{s}+stackless", .{version_string});
             },
         }
     };

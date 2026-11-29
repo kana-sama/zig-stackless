@@ -2262,7 +2262,9 @@ pub fn ensureFuncBodyUpToDate(
     };
 
     if (was_outdated) {
-        if (ies_outdated) {
+        // Coroutine specialization also observes the body's resolved calls via
+        // this dependency. They may change while its inferred error set stays the same.
+        if (ies_outdated or zcu.coroutine_observed_bodies.contains(func_index)) {
             try zcu.markDependeeOutdated(.marked_po, .{ .func_ies = func_index });
         } else {
             try zcu.markPoDependeeUpToDate(.{ .func_ies = func_index });
@@ -3325,6 +3327,7 @@ fn analyzeFuncBodyInner(
         .arena = analysis_arena.allocator(),
         .code = zir,
         .owner = anal_unit,
+        .coroutine_step = file.mod == zcu.std_mod and std.mem.eql(u8, file.sub_file_path, "lang/coroutine.zig") and std.mem.eql(u8, func_nav.name.toSlice(ip), "step"),
         .func_index = func_index,
         .func_is_naked = fn_ty_info.cc == .naked,
         .fn_ret_ty = Type.fromInterned(fn_ty_info.return_type),
@@ -3513,6 +3516,13 @@ fn analyzeFuncBodyInner(
             else => |e| return e,
         };
     }
+
+    if (sema.coroutine_suspend_site) |src| {
+        try zcu.coroutine_suspend_sites.put(gpa, func_index, src);
+    } else {
+        _ = zcu.coroutine_suspend_sites.remove(func_index);
+    }
+    if (sema.coroutine_step) try @import("../Sema/Coroutine.zig").lower(&sema, &inner_block);
 
     // Copy the block into place and mark that as the main block.
     try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.Block).@"struct".field_names.len +

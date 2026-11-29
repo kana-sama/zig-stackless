@@ -2841,6 +2841,8 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
             .tag_name,
             .type_name,
             .frame_type,
+            .coroutine_frame_size,
+            .coroutine_suspend,
             .int_from_float,
             .float_from_int,
             .ptr_from_int,
@@ -9230,6 +9232,18 @@ fn builtinCall(
         .return_address          => return rvalue(gz, ri, try gz.addNodeExtended(.ret_addr,                node), node),
         .error_return_trace      => return rvalue(gz, ri, try gz.addNodeExtended(.error_return_trace,      node), node),
         .frame                   => return rvalue(gz, ri, try gz.addNodeExtended(.frame,                   node), node),
+        .async_suspend => return simpleUnOp(gz, scope, ri, node, .{ .rl = .{ .ty = try gz.addStdLangValue(node, .async_data_type) } }, params[0], .coroutine_suspend),
+        .async_frame_size => return simpleUnOp(gz, scope, ri, node, .{ .rl = .none }, params[0], .coroutine_frame_size),
+        .async_frame, .async_init, .async_resume => {
+            const val: Zir.Inst.StdLangValue = switch (info.tag) {
+                .async_frame => .async_frame,
+                .async_init => .async_init,
+                .async_resume => .async_resume,
+                else => unreachable,
+            };
+            const callee = try gz.addStdLangValue(node, val);
+            return callWithCallee(gz, scope, ri, node, .{ .direct = callee }, builtin_token, params);
+        },
         .frame_address           => return rvalue(gz, ri, try gz.addNodeExtended(.frame_address,           node), node),
         .breakpoint              => return rvalue(gz, ri, try gz.addNodeExtended(.breakpoint,              node), node),
         .disable_instrumentation => return rvalue(gz, ri, try gz.addNodeExtended(.disable_instrumentation, node), node),
@@ -10040,9 +10054,12 @@ fn callExpr(
     node: Ast.Node.Index,
     call: Ast.full.Call,
 ) InnerError!Zir.Inst.Ref {
-    const astgen = gz.astgen;
-
     const callee = try calleeExpr(gz, scope, ri.rl, override_decl_literal_type, call.ast.fn_expr);
+    return callWithCallee(gz, scope, ri, node, callee, call.ast.lparen, call.ast.params);
+}
+
+fn callWithCallee(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index, callee: Callee, call_token: Ast.TokenIndex, args: []const Ast.Node.Index) InnerError!Zir.Inst.Ref {
+    const astgen = gz.astgen;
     const modifier: std.lang.CallModifier = blk: {
         if (gz.nosuspend_node != .none) {
             break :blk .no_suspend;
@@ -10051,7 +10068,7 @@ fn callExpr(
     };
 
     {
-        astgen.advanceSourceCursor(astgen.tree.tokenStart(call.ast.lparen));
+        astgen.advanceSourceCursor(astgen.tree.tokenStart(call_token));
         const line = astgen.source_line - gz.decl_line;
         const column = astgen.source_column;
         // Sema expects a dbg_stmt immediately before call,
@@ -10072,9 +10089,9 @@ fn callExpr(
     defer astgen.scratch.items.len = scratch_top;
 
     var scratch_index = scratch_top;
-    try astgen.scratch.resize(astgen.gpa, scratch_top + call.ast.params.len);
+    try astgen.scratch.resize(astgen.gpa, scratch_top + args.len);
 
-    for (call.ast.params) |param_node| {
+    for (args) |param_node| {
         var arg_block = gz.makeSubBlock(scope);
         defer arg_block.unstack();
 
@@ -10105,10 +10122,10 @@ fn callExpr(
                 .flags = .{
                     .pop_error_return_trace = !propagate_error_trace,
                     .packed_modifier = @intCast(@backingInt(modifier)),
-                    .args_len = @intCast(call.ast.params.len),
+                    .args_len = @intCast(args.len),
                 },
             });
-            if (call.ast.params.len != 0) {
+            if (args.len != 0) {
                 try astgen.extra.appendSlice(astgen.gpa, astgen.scratch.items[scratch_top..]);
             }
             gz.astgen.instructions.set(@backingInt(call_index), .{
@@ -10126,10 +10143,10 @@ fn callExpr(
                 .flags = .{
                     .pop_error_return_trace = !propagate_error_trace,
                     .packed_modifier = @intCast(@backingInt(modifier)),
-                    .args_len = @intCast(call.ast.params.len),
+                    .args_len = @intCast(args.len),
                 },
             });
-            if (call.ast.params.len != 0) {
+            if (args.len != 0) {
                 try astgen.extra.appendSlice(astgen.gpa, astgen.scratch.items[scratch_top..]);
             }
             gz.astgen.instructions.set(@backingInt(call_index), .{

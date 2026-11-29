@@ -3490,7 +3490,7 @@ fn serveBuildStepCompleted(
     };
     const eb_bytes_len = @sizeOf(u32) * error_bundle.extra.len + error_bundle.string_bytes.len;
     const bytes_len = @sizeOf(Server.Message.BuildStepCompleted) + eb_bytes_len +
-        (gf_size.count * @sizeOf(Server.Message.GeneratedFile)) + gf_size.size;
+        (gf_size.count * @sizeOf(Server.Message.GeneratedFile)) + gf_size.size + step.result_coroutine_frames.len;
     try s.serveMessageHeader(.{
         .tag = .bsp_step_completed,
         .bytes_len = @intCast(bytes_len),
@@ -3502,6 +3502,7 @@ fn serveBuildStepCompleted(
 
     try writeGeneratedFiles(maker.generated_files, step_index, &maker.scanned_config.configuration, s.out);
     try writeGeneratedFilesData(maker.generated_files, step_index, &maker.scanned_config.configuration, s.out);
+    try s.out.writeAll(step.result_coroutine_frames);
 
     try s.out.flush();
 }

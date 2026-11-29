@@ -60,6 +60,7 @@ result_error_bundle: std.zig.ErrorBundle = .empty,
 /// Owned by `Maker.gpa`.
 result_stderr: []const u8 = "",
 result_cached: bool = false,
+result_coroutine_frames: []const u8 = &.{},
 /// Indicates error information is missing due to allocation failure.
 result_oom: bool = false,
 result_duration_ns: ?u64 = null,
@@ -399,6 +400,8 @@ pub fn captureChildProcess(
 }
 
 pub fn clearErrorBundle(s: *Step, gpa: Allocator) void {
+    gpa.free(s.result_coroutine_frames);
+    s.result_coroutine_frames = &.{};
     s.result_error_bundle.deinit(gpa);
     s.result_error_bundle = .empty;
 }
@@ -709,6 +712,11 @@ fn zigProcessUpdate(step_index: Configuration.Step.Index, maker: *Maker, zp: *Zi
                         },
                     }
                 }
+            },
+            .coroutine_frames => {
+                const copy = try gpa.dupe(u8, body);
+                gpa.free(s.result_coroutine_frames);
+                s.result_coroutine_frames = copy;
             },
             .time_report => if (maker.web_server) |ws| {
                 const tr = body_r.takeStruct(std.zig.Server.Message.TimeReport, .little) catch unreachable;

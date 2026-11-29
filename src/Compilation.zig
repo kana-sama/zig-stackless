@@ -3047,6 +3047,21 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
             const bin_digest = man.missDigest();
             const hex_digest = Cache.binToHex(bin_digest);
 
+            if (comp.zcu) |zcu| {
+                const report = try zcu.coroutineFrameReport(arena);
+                if (report.len != 0) {
+                    comp.dirs.local_cache.handle.createDirPath(io, "coroutine-frames") catch |err|
+                        return comp.setMiscFailure(.open_output, "creating coroutine frame cache: {t}", .{err});
+                    var af = comp.dirs.local_cache.handle.createFileAtomic(io, "coroutine-frames/" ++ hex_digest, .{ .replace = true }) catch |err|
+                        return comp.setMiscFailure(.open_output, "opening coroutine frame cache: {t}", .{err});
+                    defer af.deinit(io);
+                    af.file.writeStreamingAll(io, report) catch |err|
+                        return comp.setMiscFailure(.open_output, "writing coroutine frame cache: {t}", .{err});
+                    af.replace(io) catch |err|
+                        return comp.setMiscFailure(.open_output, "writing coroutine frame cache: {t}", .{err});
+                }
+            }
+
             // Work around windows `AccessDenied` if any files within this
             // directory are open by closing and reopening the file handles.
             const need_writable_dance: enum { no, lf_only, lf_and_debug } = w: {
@@ -3966,6 +3981,7 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
             }
         }
         if (zcu.skip_analysis_this_update) break :zcu_errors;
+        if (zcu.coroutine_suspend_sites.count() != 0) try @import("Sema/Coroutine.zig").checkCallingConventions(zcu, &bundle);
         var sorted_failed_analysis: std.array_hash_map.Auto(InternPool.AnalUnit, *Zcu.ErrorMsg).DataList.Slice = s: {
             const SortOrder = struct {
                 zcu: *Zcu,

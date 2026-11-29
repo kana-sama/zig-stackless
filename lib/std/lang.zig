@@ -4,6 +4,14 @@ const builtin = @import("builtin");
 const std = @import("std.zig");
 const root = @import("root");
 
+/// Opaque identity of a stackless invocation living in caller-supplied storage.
+pub const AsyncFrame = opaque {};
+const coroutines = @import("lang/coroutine.zig");
+pub const asyncFrame = coroutines.current;
+pub const asyncFrameSize = coroutines.size;
+pub const asyncInit = coroutines.init;
+pub const asyncResume = coroutines.advance;
+
 pub const assembly = @import("lang/assembly.zig");
 
 /// This data structure is used by the Zig language code generation and

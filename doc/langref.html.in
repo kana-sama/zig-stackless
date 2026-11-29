@@ -4998,6 +4998,31 @@ fn cmpxchgWeakButNotAtomic(comptime T: type, ptr: *T, expected_value: T, new_val
       </p>
       {#header_close#}
 
+      {#header_open|@asyncFrame#}
+      <pre>{#syntax#}@asyncFrame() ?*std.lang.AsyncFrame{#endsyntax#}</pre>
+      <p>Returns a handle to the current suspending function. Returns null in an ordinary function.</p>
+      {#header_close#}
+
+      {#header_open|@asyncFrameSize#}
+      <pre>{#syntax#}@asyncFrameSize(comptime func: anytype) usize{#endsyntax#}</pre>
+      <p>Computes the number of bytes needed to initialize a frame for a known function, including space for alignment.</p>
+      {#header_close#}
+
+      {#header_open|@asyncInit#}
+      <pre>{#syntax#}@asyncInit(frame_buf: []u8, comptime func: *const fn (*anyopaque) void) *std.lang.AsyncFrame{#endsyntax#}</pre>
+      <p>Initializes a frame in caller-owned storage. The first resume supplies the argument and starts execution. The buffer length must equal the frame size.</p>
+      {#header_close#}
+
+      {#header_open|@asyncResume#}
+      <pre>{#syntax#}@asyncResume(frame: *std.lang.AsyncFrame, arg: *anyopaque) ?*anyopaque{#endsyntax#}</pre>
+      <p>Runs a suspended or newly initialized frame. Returns the pointer passed to suspend, or null when the entry returns.</p>
+      {#header_close#}
+
+      {#header_open|@asyncSuspend#}
+      <pre>{#syntax#}@asyncSuspend(data: *anyopaque) *anyopaque{#endsyntax#}</pre>
+      <p>Returns control and data to the nearest resume. When resumed, this expression evaluates to the pointer supplied by the caller.</p>
+      {#header_close#}
+
       {#header_open|@frameAddress#}
       <pre>{#syntax#}@frameAddress() usize{#endsyntax#}</pre>
       <p>
