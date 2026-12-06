@@ -1,5 +1,6 @@
 fn f(a: i32) void {
     const a = 0;
+    _ = a;
 }
 export fn entry() void {
     f(1);
@@ -7,5 +8,4 @@ export fn entry() void {
 
 // error
 //
-// :2:11: error: local constant 'a' shadows function parameter from outer scope
-// :1:6: note: previous declaration here
+// :1:6: error: unused function parameter

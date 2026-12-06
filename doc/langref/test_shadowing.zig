@@ -3,8 +3,9 @@ const pi = 3.14;
 test "inside test block" {
     // Let's even go inside another block
     {
-        var pi: i32 = 1234;
+        const pi = .{pi};
+        try @import("std").testing.expect(pi[0] == 3.14);
     }
 }
 
-// test_error=local variable shadows declaration
+// test

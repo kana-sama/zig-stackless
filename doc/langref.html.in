@@ -983,7 +983,7 @@
       humans and computers to do when reading code, and creates more optimization opportunities.
       </p>
       <p>
-      Variables are never allowed to shadow {#link|Identifiers#} from an outer scope.
+      Local variables may shadow {#link|Identifiers#} after their initializer, as described in {#link|Shadowing#}.
       </p>
       <p>
       The {#syntax#}extern{#endsyntax#} keyword or {#link|@extern#} builtin function can be used to link against a variable that is exported
@@ -2590,13 +2590,12 @@ or
       {#see_also|Labeled while|Labeled for#}
 
       {#header_open|Shadowing#}
-      <p>{#link|Identifiers#} are never allowed to "hide" other identifiers by using the same name:</p>
+      <p>Locals, parameters, and captures may shadow earlier bindings and container declarations.
+      A parameter may also shadow an earlier parameter in the same list. Primitive names are reserved.</p>
       {#code|test_shadowing.zig#}
 
       <p>
-      Because of this, when you read Zig code you can always rely on an identifier to consistently mean
-      the same thing within the scope it is defined. Note that you can, however, use the same name if
-      the scopes are separate:
+      After a block ends, the outer binding is visible again. Separate scopes can also reuse a name.
       </p>
       {#code|test_scopes.zig#}
 

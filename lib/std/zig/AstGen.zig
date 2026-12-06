@@ -12839,6 +12839,7 @@ fn detectLocalShadowing(
         });
     }
 
+    if (true) return;
     var outer_scope = false;
     find_scope: switch (scope.unwrap()) {
         .local_val => |local_val| {

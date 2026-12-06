@@ -68,6 +68,118 @@ test "global variables" {
     try expect(g2 == 1234);
 }
 
+test "local redeclaration preserves earlier pointers and defers" {
+    const S = struct {
+        fn run() !void {
+            var order: usize = 0;
+            {
+                var a: usize = 1;
+                defer order = order * 10 + a;
+                const b = &a;
+                b.* += 1;
+
+                var a: usize = a;
+                try expect(a == 2);
+                defer order = order * 10 + a;
+                a = 4;
+                try expect(b.* == 2);
+            }
+            try expect(order == 42);
+        }
+    };
+
+    try S.run();
+    try comptime S.run();
+}
+
+test "local redeclaration uses the previous bindings in initializers" {
+    const x: u8 = 1;
+    const x: u16 = x + 1;
+    var y: u16 = x;
+    y += 1;
+    const x, const y = .{ y, x };
+    try expect(x == 3 and y == 2);
+    var x = x;
+    x += 1;
+    try expect(x == 4);
+}
+
+test "nested local uses the outer binding in its initializer" {
+    const a = 1;
+    {
+        const a = .{a + 1};
+        try expect(a[0] == 2);
+    }
+    try expect(a == 1);
+}
+
+test "a parameter can shadow the parameter used as its type" {
+    const S = struct {
+        fn f(comptime x: type, x: x) u32 {
+            return x;
+        }
+    };
+    try expect(S.f(u32, 42) == 42);
+}
+
+test "nested function parameters shadow outer parameters" {
+    const S = struct {
+        fn f(x: i32) i32 {
+            const Inner = struct {
+                fn f(x: bool) i32 {
+                    return @intFromBool(x);
+                }
+            };
+            const x = x + Inner.f(true);
+            return x;
+        }
+    };
+    try expect(S.f(41) == 42);
+    try comptime expect(S.f(41) == 42);
+}
+
+test "locals and parameters shadow container declarations regardless of order" {
+    const S = struct {
+        fn add(value: u16) u16 {
+            const offset = offset + 1;
+            return value + offset;
+        }
+        const value = 1;
+        const offset = 2;
+    };
+    try expect(S.add(4) == 7);
+    try expect(S.value == 1 and S.offset == 2);
+
+    var g1 = g1;
+    g1 += 1;
+    try expect(g1 == 1235);
+}
+
+test "captures shadow locals and other captures" {
+    const x: ?u8 = 5;
+    if (x) |x| {
+        for (0..x) |x| try expect(x < 5);
+        try expect(x == 5);
+    } else unreachable;
+    try expect(x.? == 5);
+
+    const U = union(enum) { value: u8 };
+    const item: U = .{ .value = 7 };
+    switch (item) {
+        .value => |item| try expect(item == 7),
+    }
+    try expect(item.value == 7);
+
+    const result: error{Foo}!u32 = error.Foo;
+    const a = result catch |err| switch (err) {
+        error.Foo => |err| @intFromError(err),
+    };
+    const b = if (result) |v| v else |err| switch (err) {
+        error.Foo => |err| @intFromError(err),
+    };
+    try expect(a == @intFromError(error.Foo) and a == b);
+}
+
 test "comptime keyword on expressions" {
     const x: i32 = comptime x: {
         break :x 1 + 2 + 3;
