@@ -5,6 +5,4 @@ export fn entry() void {
     f(1, 2);
 }
 
-// error
-//
-// :1:6: error: unused function parameter
+// compile

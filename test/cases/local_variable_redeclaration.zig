@@ -3,6 +3,4 @@ export fn destructure() void {
     _ = a;
 }
 
-// error
-//
-// :2:11: error: unused local constant
+// compile

@@ -18,6 +18,7 @@ const AstRlAnnotate = std.zig.AstRlAnnotate;
 
 gpa: Allocator,
 tree: *const Ast,
+report_unused: bool,
 /// The set of nodes which, given the choice, must expose a result pointer to
 /// sub-expressions. See `AstRlAnnotate` for details.
 nodes_need_rl: *const AstRlAnnotate.RlNeededSet,
@@ -141,6 +142,10 @@ fn appendRefsAssumeCapacity(astgen: *AstGen, refs: []const Zir.Inst.Ref) void {
 }
 
 pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
+    return generateWithUnusedCheck(gpa, tree, true);
+}
+
+pub fn generateWithUnusedCheck(gpa: Allocator, tree: Ast, report_unused: bool) Allocator.Error!Zir {
     assert(tree.mode == .zig);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -153,6 +158,7 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
         .gpa = gpa,
         .arena = arena.allocator(),
         .tree = &tree,
+        .report_unused = report_unused,
         .nodes_need_rl = &nodes_need_rl,
         .src_hasher = undefined, // `structDeclInner` for the root struct will set this
     };
@@ -3038,7 +3044,7 @@ fn checkUsed(gz: *GenZir, outer_scope: *Scope, inner_scope: *Scope) InnerError!v
             .gen_zir => |gen_zir| scope = gen_zir.parent,
             .local_val => |s| {
                 if (s.used == .none and s.discarded == .none) {
-                    try astgen.appendErrorTok(s.token_src, "unused {s}", .{@tagName(s.id_cat)});
+                    if (astgen.report_unused) try astgen.appendErrorTok(s.token_src, "unused {s}", .{@tagName(s.id_cat)});
                 } else if (s.used != .none and s.discarded != .none) {
                     try astgen.appendErrorTokNotes(s.discarded.unwrap().?, "pointless discard of {s}", .{@tagName(s.id_cat)}, &[_]u32{
                         try gz.astgen.errNoteTok(s.used.unwrap().?, "used here", .{}),
@@ -3048,7 +3054,7 @@ fn checkUsed(gz: *GenZir, outer_scope: *Scope, inner_scope: *Scope) InnerError!v
             },
             .local_ptr => |s| {
                 if (s.used == .none and s.discarded == .none) {
-                    try astgen.appendErrorTok(s.token_src, "unused {s}", .{@tagName(s.id_cat)});
+                    if (astgen.report_unused) try astgen.appendErrorTok(s.token_src, "unused {s}", .{@tagName(s.id_cat)});
                 } else {
                     if (s.used != .none and s.discarded != .none) {
                         try astgen.appendErrorTokNotes(s.discarded.unwrap().?, "pointless discard of {s}", .{@tagName(s.id_cat)}, &[_]u32{

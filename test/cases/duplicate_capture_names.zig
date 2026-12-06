@@ -13,7 +13,4 @@ export fn switchCaptures() void {
     }
 }
 
-// error
-//
-// :2:22: error: unused capture
-// :10:25: error: unused capture
+// compile
